@@ -76,6 +76,49 @@ environment:
 
 The entrypoint re-owns the data directory to match before starting the daemon, so existing volumes are migrated automatically on first start. Unlike the previous fixuid-based setup, the image contains no setuid binaries and is compatible with `security-opt: ["no-new-privileges:true"]`.
 
+## Image size
+
+The published download is ~9.9 MB (arm64) / ~10.4 MB (amd64), about half of what
+this image used to weigh. Three changes account for that:
+
+- **No curl.** The healthcheck runs on the image's own busybox (`nc` + `md5sum`),
+  which removes curl and its TLS/HTTP/Brotli/zstd/idn dependency chain (~2.4 MB
+  compressed). The check still performs a real digest authentication against the
+  RPC endpoint when `--rpc-login` is used, follows `--rpc-restricted-bind-ip` /
+  `--rpc-bind-ip` (wildcards map to the matching loopback address), takes the
+  address and port from the *same* endpoint, and handles IPv6.
+- **A smaller daemon.** LTO plus `-ffunction-sections`, `--gc-sections`,
+  `--exclude-libs,ALL`, RELR relocations and `--as-needed` shrink the binary, and
+  libzmq is built from source and linked in statically. That removes `libzmq.so`,
+  `libstdc++.so` and `libgcc_s.so` from the image. OpenSSL, libsodium and
+  readline/ncurses stay shared on purpose: they are the dependencies that apk and
+  Trivy's CVE scan should keep covering.
+- **A flattened filesystem.** Docker layers cannot replace files from lower
+  layers, so installing on a pinned base image and then running `apk upgrade`
+  ships both the old and the new copy of every upgraded package (libcrypto alone
+  was duplicated, ~2.2 MB compressed). The runtime filesystem is therefore built
+  in a `rootfs` stage and copied into a `scratch` stage as a single layer, while
+  the daemon binary keeps its own layer so a Monero version bump only
+  re-downloads that layer.
+
+Nothing else changes at runtime: `monerod` is a normal binary in the image, PID 1
+handling and signals are untouched, and `--read-only` deployments work as before.
+
+## Keeping the image small (maintainer notes)
+
+A few deliberate choices keep the download at ~10 MB; each is worth megabytes if
+it is undone:
+
+- No `curl` in the image; extend `healthcheck.sh` (busybox) instead of adding it
+  back.
+- `libzmq` is linked in statically (built from source in the build stage, tracked
+  by Renovate). Keep OpenSSL, libsodium and readline/ncurses shared so apk/Trivy
+  keeps tracking them.
+- The runtime filesystem is flattened (`FROM scratch` + one `COPY --from=rootfs`);
+  don't reintroduce package layers on top of the base image.
+- The CI smoke test enforces a 13 MB ceiling and fails if `libzmq`,
+  `libstdc++` or `libgcc` reappear as shared libraries.
+
 ## Copyrights
 
 Code from this repository is released under MIT license. [Monero License](https://github.com/monero-project/monero/blob/master/LICENSE), [@leonardochaia License](https://github.com/leonardochaia/docker-monerod/blob/master/LICENSE)
