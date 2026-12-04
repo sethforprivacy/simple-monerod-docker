@@ -24,7 +24,11 @@ if [ "$(id -u)" = "0" ]; then
     if [ "${CUR_UID}" != "${PUID}" ] || [ "${CUR_GID}" != "${PGID}" ]; then
         chown -R "${PUID}:${PGID}" "$DATA_DIR"
     fi
-    set -- su-exec "${PUID}:${PGID}" "$@"
+    # su-exec derives HOME from the target UID's /etc/passwd entry and falls
+    # back to "/" when there is none (e.g. PUID=1001 on a NAS), which would
+    # move the daemon's default data dir to /.bitmonero and abort startup.
+    # Re-assert the image's HOME after the privilege drop.
+    set -- su-exec "${PUID}:${PGID}" env HOME="${HOME:-/home/monero}" "$@"
 fi
 
 exec "$@"
