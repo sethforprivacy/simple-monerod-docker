@@ -147,10 +147,9 @@ runs:
         REF="${{ inputs.image-ref }}"
         cleanup() { docker rm -f smoke-ro smoke-zmq smoke-rootless >/dev/null 2>&1; docker volume rm smoke-ro-vol smoke-zmq-vol smoke-rootless-vol >/dev/null 2>&1; }
         trap cleanup EXIT
-        # read-only rootfs: /tmp is not writable, so the launcher unpacks into
-        # the data dir instead
+        # read-only rootfs with only the data dir writable
         docker run --rm --read-only -v smoke-ro-vol:/home/monero/.bitmonero "${REF}" --version \
-          | grep -q "Monero '" || { echo "::error::launcher failed on a read-only rootfs"; exit 1; }
+          | grep -q "Monero '" || { echo "::error::monerod failed on a read-only rootfs"; exit 1; }
         # ZMQ publisher (statically linked libzmq) must bind
         docker run -d --name smoke-zmq -v smoke-zmq-vol:/home/monero/.bitmonero "${REF}" \
           --rpc-restricted-bind-ip=127.0.0.1 --rpc-restricted-bind-port=18089 --no-igd \

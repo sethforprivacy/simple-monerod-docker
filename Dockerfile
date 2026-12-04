@@ -136,11 +136,6 @@ RUN --mount=type=cache,target=/ccache set -ex && git clone --recursive --branch 
     && ccache -s
 
 # Strip debug symbols from the shipped binary (STACK_TRACE=OFF, so none needed)
-# and pack it with xz: registry layer compression is gzip, and xz + the
-# architecture's BCJ filter saves ~2.4 MB on this binary alone. -T1 keeps the
-# output byte-for-byte reproducible; preset 6e keeps the dict at 8 MiB so
-# unpacking stays cheap (< 0.5 s, ~8 MiB of scratch RAM).
-# Strip debug symbols from the shipped binary (STACK_TRACE=OFF, so none needed)
 RUN set -ex && strip --strip-unneeded /monero/build/release/bin/monerod
 
 # git pull and validate ban list
@@ -183,9 +178,8 @@ RUN set -ex && apk --update --no-cache upgrade
 
 # Install the runtime dependencies. The healthcheck uses the image's own
 # busybox (nc + md5sum) instead of curl, which would drag in ~2.4 MB
-# (compressed) of TLS/HTTP/Brotli/zstd/idn dependencies; xz provides the decoder
-# for the compressed daemon payload. Everything else is what the daemon and the
-# entrypoint link against.
+# (compressed) of TLS/HTTP/Brotli/zstd/idn dependencies. Everything else is what
+# the daemon and the entrypoint need.
 RUN set -ex && apk add --update --no-cache \
     ca-certificates \
     libsodium \
