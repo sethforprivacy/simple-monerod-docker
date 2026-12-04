@@ -45,8 +45,7 @@ RUN set -ex && apk add --update --no-cache \
     pkgconf \
     protobuf-dev \
     rapidjson-dev \
-    readline-dev \
-    zeromq-dev
+    readline-dev
 
 # Set necessary args and environment variables for building Monero
 ARG MONERO_BRANCH
@@ -66,7 +65,8 @@ RUN set -ex && EXPAT_SEMVER="$(echo ${EXPAT_VERSION} | sed 's/R_//;s/_/./g')" &&
     tar -xf expat-${EXPAT_SEMVER}.tar.bz2 && \
     rm expat-${EXPAT_SEMVER}.tar.bz2 && \
     cd expat-${EXPAT_SEMVER} && \
-    ./configure --enable-static --disable-shared --prefix=/usr && \
+    ./configure --enable-static --disable-shared --prefix=/usr \
+        CFLAGS="-O2 -ffunction-sections -fdata-sections" && \
     make -j${NPROC:-$(nproc)} && \
     make -j${NPROC:-$(nproc)} install
 
@@ -80,14 +80,42 @@ RUN set -ex && wget "https://github.com/NLnetLabs/unbound/archive/refs/tags/${LI
     tar -xzf ${LIBUNBOUND_VERSION}.tar.gz && \
     rm ${LIBUNBOUND_VERSION}.tar.gz && \
     cd unbound-${LIBUNBOUND_VERSION} && \
-    ./configure --disable-shared --enable-static --without-pyunbound --with-libexpat=/usr --with-ssl=/usr --with-libevent=no --without-pythonmodule --disable-flto --with-pthreads --with-libunbound-only --with-pic && \
+    ./configure --disable-shared --enable-static --without-pyunbound --with-libexpat=/usr --with-ssl=/usr --with-libevent=no --without-pythonmodule --disable-flto --with-pthreads --with-libunbound-only --with-pic \
+        CFLAGS="-O2 -ffunction-sections -fdata-sections" && \
+    make -j${NPROC:-$(nproc)} && \
+    make -j${NPROC:-$(nproc)} install
+
+# Build libzmq statically. libzmq is monerod's only C++ runtime dependency, so
+# linking it in removes libzmq.so, libstdc++.so and libgcc_s.so from the final
+# image (~1.2 MB compressed). CURVE support is disabled because monerod only
+# publishes ZMQ messages and never negotiates CURVE.
+# renovate: datasource=github-releases depName=zeromq/libzmq versioning=semver
+# (libzmq releases publish no per-asset digests, so a bump PR only carries the
+# new version; update ZEROMQ_CHECKSUM from the downloaded tarball by hand)
+ARG ZEROMQ_VERSION=v4.3.5
+ARG ZEROMQ_CHECKSUM=6653ef5910f17954861fe72332e68b03ca6e4d9c7160eb3a8de5a5a913bfab43
+RUN set -ex && ZEROMQ_SEMVER="${ZEROMQ_VERSION#v}" && \
+    wget -q "https://github.com/zeromq/libzmq/releases/download/${ZEROMQ_VERSION}/zeromq-${ZEROMQ_SEMVER}.tar.gz" && \
+    echo "${ZEROMQ_CHECKSUM}  zeromq-${ZEROMQ_SEMVER}.tar.gz" | sha256sum -c && \
+    tar -xzf "zeromq-${ZEROMQ_SEMVER}.tar.gz" && \
+    rm "zeromq-${ZEROMQ_SEMVER}.tar.gz" && \
+    cd "zeromq-${ZEROMQ_SEMVER}" && \
+    ./configure --disable-shared --enable-static --disable-curve --disable-curve-keygen \
+        --disable-Werror --enable-libunwind=no --without-docs \
+        CFLAGS="-O2 -ffunction-sections -fdata-sections" \
+        CXXFLAGS="-O2 -ffunction-sections -fdata-sections" && \
     make -j${NPROC:-$(nproc)} && \
     make -j${NPROC:-$(nproc)} install
 
 # Switch to Monero source directory
 WORKDIR /monero
 
-# Git pull Monero source at specified tag/branch and compile statically-linked monerod binary
+# Git pull Monero source at specified tag/branch and compile statically-linked monerod binary.
+# Size flags: LTO plus -ffunction-sections/-fdata-sections let --gc-sections drop
+# unreferenced code; --exclude-libs,ALL keeps symbols from statically linked
+# libraries (boost, unbound, zmq, ...) out of the dynamic symbol table;
+# -z,pack-relative-relocs packs PIE relocations into RELR; --as-needed keeps
+# unused libraries out of DT_NEEDED; --build-id=none drops the note section.
 RUN --mount=type=cache,target=/ccache set -ex && git clone --recursive --branch ${MONERO_BRANCH} \
     --depth 1 --shallow-submodules \
     https://github.com/monero-project/monero . \
@@ -98,7 +126,12 @@ RUN --mount=type=cache,target=/ccache set -ex && git clone --recursive --branch 
         *) echo "Dockerfile does not support this platform"; exit 1 ;; \
     esac \
     && mkdir -p build/release && cd build/release \
-    && cmake -D ARCH=${CMAKE_ARCH} -D STATIC=ON -D BUILD_64=ON -D CMAKE_BUILD_TYPE=Release -D BUILD_TAG=${CMAKE_BUILD_TAG} -D STACK_TRACE=OFF -D CMAKE_C_COMPILER_LAUNCHER=ccache -D CMAKE_CXX_COMPILER_LAUNCHER=ccache ../.. \
+    && cmake -D ARCH=${CMAKE_ARCH} -D STATIC=ON -D BUILD_64=ON -D CMAKE_BUILD_TYPE=Release -D BUILD_TAG=${CMAKE_BUILD_TAG} -D STACK_TRACE=OFF -D CMAKE_C_COMPILER_LAUNCHER=ccache -D CMAKE_CXX_COMPILER_LAUNCHER=ccache \
+        -D USE_LTO=ON \
+        -D CMAKE_C_FLAGS="-ffunction-sections -fdata-sections" \
+        -D CMAKE_CXX_FLAGS="-ffunction-sections -fdata-sections" \
+        -D CMAKE_EXE_LINKER_FLAGS="-flto=${NPROC:-$(nproc)} -Wl,--as-needed -Wl,--gc-sections -Wl,--build-id=none -Wl,--exclude-libs,ALL -Wl,-z,pack-relative-relocs" \
+        ../.. \
     && cd /monero && nice -n 19 ionice -c2 -n7 make -j${NPROC:-$(nproc)} -C build/release daemon \
     && ccache -s
 
@@ -130,28 +163,55 @@ RUN set -ex && git clone https://github.com/Boog900/monero-ban-list \
     && grep -E "^\[GNUPG:\] VALIDSIG .* ${JEFFRO256_FINGERPRINT}\$" jeffro256.status
 
 # Begin final image build
+# The runtime filesystem is assembled in its own stage and then flattened into a
+# single layer. Docker layers cannot replace files from lower layers, so
+# installing packages on top of a pinned base image and then upgrading them
+# ships both the old and the new copy of every upgraded file (libcrypto and
+# busybox alone duplicate ~3.5 MB compressed). Flattening drops the stale
+# copies. The daemon binary keeps its own layer so a Monero version bump only
+# re-downloads that layer.
 # Select Alpine 3 for the base image
-FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS final
+FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS rootfs
 
 # Upgrade base image
 RUN set -ex && apk --update --no-cache upgrade
 
-# Install all dependencies for static binaries + curl for healthcheck
+# Install the runtime dependencies. The healthcheck uses the image's own
+# busybox (nc + md5sum) instead of curl, which would drag in ~2.4 MB
+# (compressed) of TLS/HTTP/Brotli/zstd/idn dependencies. Everything else is what
+# the daemon and the entrypoint need.
 RUN set -ex && apk add --update --no-cache \
-    curl \
     ca-certificates \
     libsodium \
     ncurses-libs \
     numactl-tools \
     readline \
     su-exec \
-    tzdata \
-    zeromq
+    tzdata
 
 # Add user and setup directories for monerod
-RUN set -ex && adduser -Ds /bin/ash monero \
+ARG MONERO_UID=1000
+ARG MONERO_GID=1000
+RUN set -ex && addgroup -g ${MONERO_GID} monero \
+    && adduser -D -u ${MONERO_UID} -G monero -s /bin/ash monero \
     && mkdir -p /home/monero/.bitmonero \
-    && chown -R monero:monero /home/monero/.bitmonero
+    && chown -R ${MONERO_UID}:${MONERO_GID} /home/monero/.bitmonero
+
+FROM scratch
+
+# Same ids as the monero user created in the rootfs stage / entrypoint's PUID
+# default. Declared here because the scratch stage needs them for --chown.
+ARG MONERO_UID=1000
+ARG MONERO_GID=1000
+
+# Matches the PATH the Alpine base image sets; monerod is resolved by name.
+ENV PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Pin HOME so the daemon's default data dir remains /home/monero/.bitmonero;
+# the entrypoint drops privileges to this user (or PUID/PGID) via su-exec.
+ENV HOME="/home/monero"
+
+# The flattened distribution filesystem (base image + upgraded packages).
+COPY --from=rootfs / /
 
 # Copy and enable entrypoint script
 # PID 1 stays root by design: the entrypoint must be able to re-own the
@@ -165,15 +225,12 @@ ENTRYPOINT [ "/entrypoint.sh" ]
 # Copy healthcheck script
 COPY --chmod=0755 healthcheck.sh /healthcheck.sh
 
-# Pin HOME so the daemon's default data dir remains /home/monero/.bitmonero;
-# the entrypoint drops privileges to this user (or PUID/PGID) via su-exec.
-ARG MONERO_USER="monero"
-ENV HOME="/home/${MONERO_USER}"
-
-# Switch to home directory and install newly built monerod binary
-WORKDIR /home/${MONERO_USER}
-COPY --chown=monero:monero --from=build /monero/build/release/bin/monerod /usr/local/bin/monerod
-COPY --chown=monero:monero --from=build /monero/monero-ban-list/ban_list.txt ./ban_list.txt
+# Switch to home directory and install newly built monerod binary.
+# Numeric ownership is used because the scratch stage has no passwd database to
+# resolve the user name from.
+WORKDIR /home/monero
+COPY --chown=${MONERO_UID}:${MONERO_GID} --from=build /monero/monero-ban-list/ban_list.txt ./ban_list.txt
+COPY --chown=${MONERO_UID}:${MONERO_GID} --from=build /monero/build/release/bin/monerod /usr/local/bin/monerod
 
 # Expose p2p port
 EXPOSE 18080

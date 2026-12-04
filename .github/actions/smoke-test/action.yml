@@ -1,5 +1,5 @@
 name: "Smoke-test monerod image"
-description: "Verify the image reports the pinned Monero version and reaches a healthy state"
+description: "Verify the image reports the pinned Monero version, reaches a healthy state, keeps its behavioural guarantees and does not regress in size"
 inputs:
   image-ref:
     description: "Image reference to test (tag or name@digest ref)"
@@ -18,7 +18,47 @@ runs:
         echo "Reported: ${OUT}"
         echo "${OUT}" | grep -q "${EXPECTED}" \
           || { echo "::error::monerod --version does not contain expected tag ${EXPECTED}"; exit 1; }
-    - name: Verify the container reaches a healthy state
+
+    - name: Verify image contents (binary, link surface, no setuid)
+      shell: bash
+      run: |
+        set -euo pipefail
+        REF="${{ inputs.image-ref }}"
+        out="$(docker run --rm --entrypoint sh "${REF}" -c '
+          set -e
+          test -x /usr/local/bin/monerod
+          # interactive console must keep readline (line editing/history)
+          strings /usr/local/bin/monerod | grep -q readline_buffer && echo "readline=ok"
+          # libzmq, libstdc++ and libgcc are linked in, not shipped
+          echo "needed=$(ldd /usr/local/bin/monerod | awk "/=>/ { print \$1 }" | sort -u | tr "\n" " ")"
+          # nothing is setuid/setgid
+          if find / -xdev -perm /6000 -type f 2>/dev/null | grep -q .; then echo "setuid=found"; fi
+          # the ban list is baked in
+          test "$(wc -l < /home/monero/ban_list.txt)" -gt 100 && echo "banlist=ok"
+        ')"
+        echo "${out}"
+        grep -q 'readline=ok' <<<"${out}" || { echo "::error::monerod built without readline support"; exit 1; }
+        grep -q 'banlist=ok' <<<"${out}" || { echo "::error::ban list missing from image"; exit 1; }
+        grep -q 'setuid=found' <<<"${out}" && { echo "::error::setuid/setgid binaries in image"; exit 1; }
+        needed="$(sed -n 's/^needed=//p' <<<"${out}")"
+        case "${needed}" in
+          *libssl.so*) ;;
+          *) echo "::error::monerod does not link libssl dynamically: ${needed}"; exit 1 ;;
+        esac
+        case "${needed}" in
+          *libcrypto.so*) ;;
+          *) echo "::error::monerod does not link libcrypto dynamically: ${needed}"; exit 1 ;;
+        esac
+        case "${needed}" in
+          *libzmq*|*libstdc++*|*libgcc*) echo "::error::libzmq/libstdc++/libgcc should be linked in: ${needed}"; exit 1 ;;
+        esac
+        for lib in libstdc++ libzmq libgcc; do
+          docker run --rm --entrypoint sh "${REF}" -c "ls /usr/lib/${lib}* 2>/dev/null" | grep -q . \
+            && { echo "::error::${lib} should be linked into monerod, not shipped"; exit 1; }
+        done
+        echo "Image contents OK"
+
+    - name: Verify the container reaches a healthy state and serves RPC
       shell: bash
       run: |
         set -uo pipefail
@@ -40,4 +80,171 @@ runs:
           echo "::error::healthcheck did not pass within timeout"; docker logs "$CID" || true
           docker rm -f "$CID" >/dev/null 2>&1 || true; exit 1
         fi
-        docker rm -f "$CID" >/dev/null 2>&1 || true
+        # restricted RPC must answer, and the daemon must not run as root
+        docker exec "$CID" wget -q -O - http://127.0.0.1:18089/get_height | grep -q '"height"' \
+          || { echo "::error::restricted RPC /get_height did not answer"; docker rm -f "$CID" >/dev/null 2>&1; exit 1; }
+        uid="$(docker exec "$CID" sh -c 'awk "/^Uid:/{print \$2}" /proc/1/status')"
+        [ "${uid}" != "0" ] || { echo "::error::daemon runs as uid 0"; docker rm -f "$CID" >/dev/null 2>&1; exit 1; }
+        docker rm -f "$CID" >/dev/null 2>&1
+
+    - name: Verify --rpc-login digest auth and PUID/PGID handling
+      shell: bash
+      run: |
+        set -uo pipefail
+        REF="${{ inputs.image-ref }}"
+        cleanup() { docker rm -f smoke-auth smoke-puid smoke-bind >/dev/null 2>&1; docker volume rm smoke-auth-vol smoke-puid-vol smoke-bind-vol >/dev/null 2>&1; }
+        trap cleanup EXIT
+        healthy() { # $1=container
+          for i in $(seq 1 40); do
+            s="$(docker inspect -f '{{.State.Health.Status}}' "$1" 2>/dev/null || echo gone)"
+            [ "${s}" = healthy ] && return 0
+            case "${s}" in unhealthy|gone) docker logs "$1" || true; return 1 ;; esac
+            sleep 3
+          done
+          docker logs "$1" || true; return 1
+        }
+        # the healthcheck has to authenticate against the RPC endpoint when
+        # credentials are on the command line
+        docker run -d --name smoke-auth -v smoke-auth-vol:/home/monero/.bitmonero "${REF}" \
+          --rpc-restricted-bind-ip=0.0.0.0 --rpc-restricted-bind-port=18089 --no-igd --no-zmq \
+          --rpc-login=smoke:s3cret --offline >/dev/null
+        healthy smoke-auth || { echo "::error::healthcheck failed with --rpc-login (digest auth)"; exit 1; }
+        # wget exits non-zero on the expected 401, so keep that out of pipefail
+        if (docker exec smoke-auth sh -c 'wget -S -O /dev/null http://127.0.0.1:18089/get_height 2>&1' || true) | grep -q 401; then
+          echo "unauthenticated RPC correctly rejected with 401"
+        else
+          echo "::error::RPC did not reject unauthenticated requests"; exit 1
+        fi
+        # PUID/PGID must be honoured for hosts whose uid has no passwd entry
+        docker run -d --name smoke-puid -v smoke-puid-vol:/home/monero/.bitmonero \
+          -e PUID=4321 -e PGID=4322 "${REF}" \
+          --rpc-restricted-bind-ip=0.0.0.0 --rpc-restricted-bind-port=18089 --no-igd --no-zmq --offline >/dev/null
+        healthy smoke-puid || { echo "::error::healthcheck failed with PUID/PGID"; exit 1; }
+        uid="$(docker exec smoke-puid sh -c 'awk "/^Uid:/{print \$2}" /proc/1/status')"
+        owner="$(docker exec smoke-puid sh -c 'stat -c %u:%g /home/monero/.bitmonero')"
+        [ "${uid}" = "4321" ] || { echo "::error::PUID not honoured (uid ${uid})"; exit 1; }
+        [ "${owner}" = "4321:4322" ] || { echo "::error::data dir not re-owned (${owner})"; exit 1; }
+        # the healthcheck must follow the configured bind address and must pair
+        # address and port from the same endpoint
+        docker run -d --name smoke-bind -v smoke-bind-vol:/home/monero/.bitmonero "${REF}" \
+          --rpc-restricted-bind-ip=127.0.0.2 --rpc-restricted-bind-port=18089 --no-igd --no-zmq \
+          --rpc-login=smoke:s3cret --offline >/dev/null
+        healthy smoke-bind || { echo "::error::healthcheck ignored --rpc-restricted-bind-ip=127.0.0.2"; exit 1; }
+        docker rm -f smoke-bind >/dev/null 2>&1
+        docker run -d --name smoke-bind -v smoke-bind-vol:/home/monero/.bitmonero "${REF}" \
+          --rpc-bind-ip=127.0.0.2 --rpc-restricted-bind-port=18089 --no-igd --no-zmq --offline >/dev/null
+        healthy smoke-bind || { echo "::error::healthcheck mixed --rpc-bind-ip with the restricted port"; exit 1; }
+        docker rm -f smoke-bind >/dev/null 2>&1
+        docker run -d --name smoke-bind -v smoke-bind-vol:/home/monero/.bitmonero "${REF}" \
+          --rpc-restricted-bind-ip=127.0.0.2 --no-igd --no-zmq --offline >/dev/null
+        healthy smoke-bind || { echo "::error::healthcheck used the restricted address without a restricted port"; exit 1; }
+        echo "auth + PUID/PGID + bind address OK"
+
+    - name: Verify hardened deployments (read-only rootfs, ZMQ publisher)
+      shell: bash
+      run: |
+        set -uo pipefail
+        REF="${{ inputs.image-ref }}"
+        cleanup() { docker rm -f smoke-ro smoke-zmq smoke-rootless >/dev/null 2>&1; docker volume rm smoke-ro-vol smoke-zmq-vol smoke-rootless-vol >/dev/null 2>&1; }
+        trap cleanup EXIT
+        # read-only rootfs with only the data dir writable
+        docker run --rm --read-only -v smoke-ro-vol:/home/monero/.bitmonero "${REF}" --version \
+          | grep -q "Monero '" || { echo "::error::monerod failed on a read-only rootfs"; exit 1; }
+        # ZMQ publisher (statically linked libzmq) must bind
+        docker run -d --name smoke-zmq -v smoke-zmq-vol:/home/monero/.bitmonero "${REF}" \
+          --rpc-restricted-bind-ip=127.0.0.1 --rpc-restricted-bind-port=18089 --no-igd \
+          --zmq-pub=tcp://127.0.0.1:19082 --offline >/dev/null 2>&1 || true
+        sleep 8
+        if docker exec smoke-zmq sh -c "awk '/:4A8A/ { found = 1 } END { exit !found }' /proc/net/tcp"; then
+          echo "ZMQ publisher listening"
+        else
+          echo "::error::ZMQ publisher did not bind on 19082"; docker logs smoke-zmq || true; exit 1
+        fi
+        # rootless start (docker run --user) and no-new-privileges must work too
+        docker run -d --name smoke-rootless --user 1000:1000 -v smoke-rootless-vol:/home/monero/.bitmonero \
+          "${REF}" --rpc-restricted-bind-ip=127.0.0.1 --rpc-restricted-bind-port=18089 --offline >/dev/null
+        rootless_uid=""
+        for i in $(seq 1 30); do
+          rootless_uid="$(docker exec smoke-rootless sh -c "awk '/^Uid:/{print \$2}' /proc/1/status" 2>/dev/null || true)"
+          [ "${rootless_uid}" = "1000" ] && break
+          sleep 1
+        done
+        if [ "${rootless_uid}" = "1000" ]; then
+          echo "rootless (--user 1000:1000) starts and runs as uid 1000"
+        else
+          echo "::error::--user 1000:1000 did not start correctly"; docker logs smoke-rootless || true; exit 1
+        fi
+        docker run --rm --security-opt=no-new-privileges "${REF}" --version | grep -q "Monero '" \
+          || { echo "::error::image fails under no-new-privileges"; exit 1; }
+        echo "hardened deployments OK"
+
+    - name: Verify healthcheck logic against fake RPC responses
+      shell: bash
+      run: |
+        set -uo pipefail
+        REF="${{ inputs.image-ref }}"
+        TMP="$(mktemp -d)"
+        trap 'rm -rf "${TMP}"' EXIT
+        # Serves a canned HTTP status on the RPC port as PID 1, then runs the
+        # image's /healthcheck.sh with daemon-like argv so the script resolves
+        # the port and credentials the way it would for a real monerod.
+        cat >"${TMP}/fake.sh" <<'FAKE'
+        #!/bin/sh
+        port=18089
+        cat >/tmp/handler.sh <<H
+        #!/bin/sh
+        while read -r line; do
+          line=\${line%"\$(printf '\\r')"}
+          [ -z "\$line" ] && break
+        done
+        case "${FAKE_STATUS}" in
+          401) printf 'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest qop="auth",algorithm=MD5,realm="monero-rpc",nonce="abc",stale=false\r\nContent-Length: 0\r\n\r\n' ;;
+          000) exit 0 ;;
+          *)   printf 'HTTP/1.1 ${FAKE_STATUS} Fake\r\nContent-Length: 2\r\n\r\n{}' ;;
+        esac
+        H
+        chmod +x /tmp/handler.sh
+        nc -lk -p "$port" -e /tmp/handler.sh 2>/dev/null &
+        sleep 1
+        /healthcheck.sh
+        rc=$?
+        echo "health_rc=$rc"
+        kill %1 2>/dev/null
+        exit "$rc"
+        FAKE
+        chmod +x "${TMP}/fake.sh"
+        check() { # $1=status $2=extra daemon args $3=expect(ok|fail) $4=label
+          local out rc verdict
+          out="$(docker run --rm -v "${TMP}:/w:ro" -e FAKE_STATUS="$1" --entrypoint /bin/sh                 "${REF}" /w/fake.sh --rpc-restricted-bind-port=18089 ${2:-} 2>&1 || true)"
+          rc="$(sed -n 's/.*health_rc=\([0-9]*\).*/\1/p' <<<"${out}" | tail -n1)"
+          if [ "${rc:-none}" = "0" ]; then verdict=ok; else verdict=fail; fi
+          if [ "${verdict}" = "$3" ]; then
+            echo "healthcheck vs ${4}: rc=${rc:-none} (expected $3)"
+          else
+            echo "::error::healthcheck vs ${4}: expected $3, got rc=${rc:-none}"; exit 1
+          fi
+        }
+        check 200 ""                 ok   "200 without credentials"
+        check 401 ""                 ok   "401 without credentials (creds may come from --config-file)"
+        check 401 "--rpc-login=u:p"  fail "401 with credentials on the command line"
+        check 500 ""                 fail "500 error"
+        check 000 ""                 fail "no response"
+        # and it must fail when nothing is listening at all
+        if docker run --rm --entrypoint sh "${REF}" -c '/healthcheck.sh; echo rc=$?' 2>/dev/null | grep -q 'rc=0'; then
+          echo "::error::healthcheck passed with no daemon listening"; exit 1
+        fi
+        echo "healthcheck logic OK"
+
+    - name: Report shipped image size
+      shell: bash
+      run: |
+        set -euo pipefail
+        REF="${{ inputs.image-ref }}"
+        size_mb="$(docker save "${REF}" | gzip -9 -n | wc -c | awk '{ printf "%.2f", $1/1000000 }')"
+        echo "Compressed image size: ${size_mb} MB"
+        echo "### Shipped size: ${size_mb} MB" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+        # Guard rail against silent bloat (arm64 ~9.9 MB, amd64 ~10.4 MB). Raise
+        # deliberately if the image genuinely needs to grow.
+        if awk -v s="${size_mb}" 'BEGIN { exit !(s > 13) }'; then
+          echo "::error::image grew to ${size_mb} MB (limit 13 MB)"; exit 1
+        fi
