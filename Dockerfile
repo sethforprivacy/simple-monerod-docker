@@ -1,6 +1,6 @@
 # renovate: datasource=github-releases depName=monero-project/monero versioning=loose
-ARG MONERO_BRANCH=v0.18.5.4
-ARG MONERO_COMMIT_HASH=85f036ba7019cd36f08e8a38a27c37ea7b522618
+ARG MONERO_BRANCH=v0.18.5.5
+ARG MONERO_COMMIT_HASH=618450bc6b3c9fc87f82156c9b6153f6af00b814
 
 # Select Alpine 3 for the build image base
 FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS build
