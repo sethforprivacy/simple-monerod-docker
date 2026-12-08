@@ -29,7 +29,7 @@ env:
   GHCR_REPO: ghcr.io/${{ github.repository_owner }}/simple-monerod
   # Patched branch: suffix every published tag so a dispatch from here can
   # never overwrite the plain release tag (or `latest`) that users pull.
-  TAG_SUFFIX: -rpc-timeouts
+  TAG_SUFFIX: -rpc-timeouts-jemalloc
 
 jobs:
   build:
