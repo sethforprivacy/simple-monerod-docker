@@ -147,8 +147,8 @@ RUN set -ex && strip --strip-unneeded /monero/build/release/bin/monerod
 # a single arena. Built after monerod so allocator updates never invalidate the
 # daemon compile cache.
 # renovate: datasource=github-release-attachments depName=jemalloc/jemalloc versioning=semver
-ARG JEMALLOC_VERSION=5.3.0
-ARG JEMALLOC_CHECKSUM=2db82d1e7119df3e71b7640219b6dfe84789bc0537983c3b7ac4f7189aecfeaa
+ARG JEMALLOC_VERSION=5.4.0
+ARG JEMALLOC_CHECKSUM=200776fac271093e7c2f21edd6d62657ecd2be578d9328633f2a86bfa6ef4f1d
 RUN set -ex && cd /tmp \
     && wget -q "https://github.com/jemalloc/jemalloc/releases/download/${JEMALLOC_VERSION}/jemalloc-${JEMALLOC_VERSION}.tar.bz2" \
     && echo "${JEMALLOC_CHECKSUM}  jemalloc-${JEMALLOC_VERSION}.tar.bz2" | sha256sum -c \
