@@ -92,12 +92,18 @@ runs:
         fi
         # The daemon must run with the image's allocator preloaded. Probe jemalloc
         # via MALLOC_CONF (jemalloc validates it on first use; musl ignores it) and
-        # confirm an explicit empty LD_PRELOAD= opts out cleanly.
-        if ! docker run --rm -e MALLOC_CONF=bogus:1 "${REF}" --version 2>&1 | grep -q 'Invalid conf pair'; then
-          echo "::error::daemon is not running with jemalloc preloaded"; exit 1
+        # confirm an explicit empty LD_PRELOAD= opts out cleanly. Capture output
+        # before grepping so set -o pipefail does not turn grep -q's early exit
+        # into SIGPIPE (141) on docker run.
+        jemalloc_out="$(docker run --rm -e MALLOC_CONF=bogus:1 "${REF}" --version 2>&1 || true)"
+        if ! grep -q 'Invalid conf pair' <<<"${jemalloc_out}"; then
+          echo "::error::daemon is not running with jemalloc preloaded: ${jemalloc_out}"
+          docker rm -f "$CID" >/dev/null 2>&1 || true; exit 1
         fi
-        if docker run --rm -e LD_PRELOAD= -e MALLOC_CONF=bogus:1 "${REF}" --version 2>&1 | grep -q 'Invalid conf pair'; then
-          echo "::error::explicit LD_PRELOAD= does not opt out of the preload"; exit 1
+        optout_out="$(docker run --rm -e LD_PRELOAD= -e MALLOC_CONF=bogus:1 "${REF}" --version 2>&1 || true)"
+        if grep -q 'Invalid conf pair' <<<"${optout_out}"; then
+          echo "::error::explicit LD_PRELOAD= does not opt out of the preload: ${optout_out}"
+          docker rm -f "$CID" >/dev/null 2>&1 || true; exit 1
         fi
         echo "jemalloc preload=ok (and opt-out works)"
         # restricted RPC must answer, and the daemon must not run as root
