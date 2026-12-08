@@ -138,6 +138,34 @@ RUN --mount=type=cache,target=/ccache set -ex && git clone --recursive --branch 
 # Strip debug symbols from the shipped binary (STACK_TRACE=OFF, so none needed)
 RUN set -ex && strip --strip-unneeded /monero/build/release/bin/monerod
 
+# Build a C-only jemalloc for the daemon. Alpine's jemalloc package links
+# libstdc++ and libgcc_s, which the runtime image deliberately does not ship
+# (monerod links them in statically), and it drags in jeprof/perl. A C-only
+# build is ~250 KB compressed and needs nothing but musl. monerod's
+# block-serving path allocates multi-MB buffers per request, and musl's
+# allocator turns every allocation above 128 KiB into an mmap/munmap pair from
+# a single arena. Built after monerod so allocator updates never invalidate the
+# daemon compile cache.
+# renovate: datasource=github-release-attachments depName=jemalloc/jemalloc versioning=semver
+ARG JEMALLOC_VERSION=5.3.0
+ARG JEMALLOC_CHECKSUM=2db82d1e7119df3e71b7640219b6dfe84789bc0537983c3b7ac4f7189aecfeaa
+RUN set -ex && cd /tmp \
+    && wget -q "https://github.com/jemalloc/jemalloc/releases/download/${JEMALLOC_VERSION}/jemalloc-${JEMALLOC_VERSION}.tar.bz2" \
+    && echo "${JEMALLOC_CHECKSUM}  jemalloc-${JEMALLOC_VERSION}.tar.bz2" | sha256sum -c \
+    && tar -xf "jemalloc-${JEMALLOC_VERSION}.tar.bz2" \
+    && rm "jemalloc-${JEMALLOC_VERSION}.tar.bz2" \
+    && cd "jemalloc-${JEMALLOC_VERSION}" \
+    && case ${TARGETARCH:-amd64} in \
+        "arm64") JEMALLOC_LG_PAGE=16 ;; \
+        *) JEMALLOC_LG_PAGE=12 ;; \
+    esac \
+    && ./configure --prefix=/usr --disable-cxx --disable-static --enable-shared \
+        --disable-prof --disable-doc --with-lg-page=${JEMALLOC_LG_PAGE} \
+        CFLAGS="-O2 -ffunction-sections -fdata-sections" \
+    && make -j${NPROC:-$(nproc)} \
+    && make -j${NPROC:-$(nproc)} install_lib_shared \
+    && strip --strip-unneeded /usr/lib/libjemalloc.so.2
+
 # git pull and validate ban list
 # gpg --verify accepts a signature from any imported key, so each signature is
 # also matched to its signer's pinned primary key fingerprint; a swapped key
@@ -196,6 +224,9 @@ RUN set -ex && addgroup -g ${MONERO_GID} monero \
     && adduser -D -u ${MONERO_UID} -G monero -s /bin/ash monero \
     && mkdir -p /home/monero/.bitmonero \
     && chown -R ${MONERO_UID}:${MONERO_GID} /home/monero/.bitmonero
+
+# Allocator for the daemon; see the build stage for why it is built from source.
+COPY --from=build /usr/lib/libjemalloc.so.2 /usr/lib/libjemalloc.so.2
 
 FROM scratch
 
