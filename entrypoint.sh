@@ -9,6 +9,15 @@ PGID="${PGID:-1000}"
 # Require --non-interactive so monerod stays attached as PID 1 and logs to stdout
 set -- "monerod" "--non-interactive" "$@"
 
+# musl turns every allocation above 128 KiB into its own mmap/munmap pair and
+# keeps a single arena; monerod builds multi-megabyte response buffers per
+# wallet request, making that a large share of serving CPU. Preload the image's
+# C-only jemalloc for monerod only, and let operators opt out by setting
+# LD_PRELOAD (including to an empty value) or tune via MALLOC_CONF.
+if [ -e /usr/lib/libjemalloc.so.2 ] && [ -z "${LD_PRELOAD+x}" ]; then
+    set -- env LD_PRELOAD=/usr/lib/libjemalloc.so.2 "$@"
+fi
+
 # Configure NUMA interleaving only when the kernel actually supports it:
 # numactl exits nonzero on non-NUMA systems, which would kill the container.
 if command -v numactl >/dev/null 2>&1 && numactl --show >/dev/null 2>&1; then

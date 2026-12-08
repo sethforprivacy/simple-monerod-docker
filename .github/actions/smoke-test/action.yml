@@ -56,6 +56,16 @@ runs:
           docker run --rm --entrypoint sh "${REF}" -c "ls /usr/lib/${lib}* 2>/dev/null" | grep -q . \
             && { echo "::error::${lib} should be linked into monerod, not shipped"; exit 1; }
         done
+        # The daemon preloads a C-only jemalloc from the image; it must be present
+        # and must not pull libstdc++ or libgcc_s back into the runtime image.
+        docker run --rm --entrypoint sh "${REF}" -c '
+          set -e
+          test -f /usr/lib/libjemalloc.so.2
+          if ldd /usr/lib/libjemalloc.so.2 2>/dev/null | grep -qE "libstdc\+\+|libgcc"; then
+            echo "jemalloc links a C++ runtime"; exit 1
+          fi
+          echo "jemalloc=ok"
+        '
         echo "Image contents OK"
 
     - name: Verify the container reaches a healthy state and serves RPC
@@ -80,6 +90,16 @@ runs:
           echo "::error::healthcheck did not pass within timeout"; docker logs "$CID" || true
           docker rm -f "$CID" >/dev/null 2>&1 || true; exit 1
         fi
+        # The daemon must run with the image's allocator preloaded. Probe jemalloc
+        # via MALLOC_CONF (jemalloc validates it on first use; musl ignores it) and
+        # confirm an explicit empty LD_PRELOAD= opts out cleanly.
+        if ! docker run --rm -e MALLOC_CONF=bogus:1 "${REF}" --version 2>&1 | grep -q 'Invalid conf pair'; then
+          echo "::error::daemon is not running with jemalloc preloaded"; exit 1
+        fi
+        if docker run --rm -e LD_PRELOAD= -e MALLOC_CONF=bogus:1 "${REF}" --version 2>&1 | grep -q 'Invalid conf pair'; then
+          echo "::error::explicit LD_PRELOAD= does not opt out of the preload"; exit 1
+        fi
+        echo "jemalloc preload=ok (and opt-out works)"
         # restricted RPC must answer, and the daemon must not run as root
         docker exec "$CID" wget -q -O - http://127.0.0.1:18089/get_height | grep -q '"height"' \
           || { echo "::error::restricted RPC /get_height did not answer"; docker rm -f "$CID" >/dev/null 2>&1; exit 1; }

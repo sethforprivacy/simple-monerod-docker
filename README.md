@@ -76,10 +76,17 @@ environment:
 
 The entrypoint re-owns the data directory to match before starting the daemon, so existing volumes are migrated automatically on first start. Unlike the previous fixuid-based setup, the image contains no setuid binaries and is compatible with `security-opt: ["no-new-privileges:true"]`.
 
+## Allocator
+
+Alpine uses musl's allocator, which serves every allocation above 128 KiB via its own `mmap`/`munmap` pair and serializes concurrent threads on a single arena. Because `monerod` allocates multi-megabyte buffers while serving wallet syncs (`/getblocks.bin`), the image builds a C-only `jemalloc` from source (no `libstdc++`/`libgcc_s`) and preloads it for `monerod` in the entrypoint.
+
+- **Opt out:** pass `-e LD_PRELOAD=""` to fall back to musl's allocator.
+- **Tune:** pass `MALLOC_CONF` (for example `-e MALLOC_CONF="narenas:4,dirty_decay_ms:2000,muzzy_decay_ms:0"` on memory-constrained hosts, or `-e MALLOC_CONF="thp:always"` if you want huge-page extents on a host with `madvise` THP).
+
 ## Image size
 
-The published download is ~9.9 MB (arm64) / ~10.4 MB (amd64), about half of what
-this image used to weigh. Three changes account for that:
+The published download is ~10 MB (arm64) / ~10.6 MB (amd64), about half of what
+this image used to weigh. Four changes account for that:
 
 - **No curl.** The healthcheck runs on the image's own busybox (`nc` + `md5sum`),
   which removes curl and its TLS/HTTP/Brotli/zstd/idn dependency chain (~2.4 MB
@@ -93,6 +100,9 @@ this image used to weigh. Three changes account for that:
   `libstdc++.so` and `libgcc_s.so` from the image. OpenSSL, libsodium and
   readline/ncurses stay shared on purpose: they are the dependencies that apk and
   Trivy's CVE scan should keep covering.
+- **A C-only jemalloc.** `libjemalloc.so.2` is built from source with
+  `--disable-cxx` (~250 KB compressed) so the runtime image keeps zero
+  `libstdc++`/`libgcc_s` dependencies.
 - **A flattened filesystem.** Docker layers cannot replace files from lower
   layers, so installing on a pinned base image and then running `apk upgrade`
   ships both the old and the new copy of every upgraded package (libcrypto alone
@@ -117,7 +127,9 @@ it is undone:
 - The runtime filesystem is flattened (`FROM scratch` + one `COPY --from=rootfs`);
   don't reintroduce package layers on top of the base image.
 - The CI smoke test enforces a 13 MB ceiling and fails if `libzmq`,
-  `libstdc++` or `libgcc` reappear as shared libraries.
+  `libstdc++` or `libgcc` reappear as shared libraries. That is also why
+  jemalloc is built from source in the build stage instead of using Alpine's
+  package (which pulls in `libstdc++`, `libgcc_s` and `jeprof`).
 
 ## Copyrights
 
