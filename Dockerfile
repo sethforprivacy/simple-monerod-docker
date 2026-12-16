@@ -3,7 +3,7 @@ ARG MONERO_BRANCH=v0.18.5.5
 ARG MONERO_COMMIT_HASH=618450bc6b3c9fc87f82156c9b6153f6af00b814
 
 # Select Alpine 3 for the build image base
-FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS build
+FROM alpine:3.25.1@sha256:d9cf96350ec9866cddd85dd2e5aabdde338cd3171de5cac73f2d3f02f3eb21e6 AS build
 LABEL author="seth@sethforprivacy.com" \
       maintainer="seth@sethforprivacy.com"
 
@@ -199,7 +199,7 @@ RUN set -ex && git clone https://github.com/Boog900/monero-ban-list \
 # copies. The daemon binary keeps its own layer so a Monero version bump only
 # re-downloads that layer.
 # Select Alpine 3 for the base image
-FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS rootfs
+FROM alpine:3.25.1@sha256:d9cf96350ec9866cddd85dd2e5aabdde338cd3171de5cac73f2d3f02f3eb21e6 AS rootfs
 
 # Upgrade base image
 RUN set -ex && apk --update --no-cache upgrade
